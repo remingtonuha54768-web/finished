@@ -32,9 +32,13 @@ This skill is intentionally split into analysis, crawl, and validation phases so
 
 ## What this skill should produce
 
-The final deliverable is a JSON file named:
+The final deliverable is a JSON file named with the category name and target domain when upstream category context is available:
 
-`<domain>_<YYYYMMDD_HHMMSS>.json`
+`<category>_<domain>.json`
+
+If no category context is available, use:
+
+`<domain>.json`
 
 **Success is defined by count validation, not by producing a file.** See [Completion Rule](#completion-rule-non-negotiable) above. A crawl whose exported count does not match the actual article-list count is a failure, regardless of whether a file was written.
 
@@ -73,10 +77,9 @@ The task is only complete when the exported link count matches the actual articl
 
 - Focus only on article-list pages and article links.
 - Ignore navigation, banners, footers, ads, sidebars, tag pages, recommendation modules, and pagination controls.
-- Use `patchright` as the primary execution strategy for analysis, crawling, and validation when the dependency is available.
+- Use `patchright` as the sole execution strategy for analysis, crawling, and validation.
 - Prefer rendered-page inspection and realistic browsing behavior when the site is dynamic or mildly protected.
-- Fall back to ordinary Playwright only when `patchright` is unavailable or fails for reasons unrelated to site access.
-- For every website, use low-pressure crawling by default: single-page traversal, no parallel page fetching, and a randomized long sleep after every list page attempt.
+- For every website, use low-pressure crawling by default: single-page traversal, no parallel page fetching, and a randomized 2-5 second sleep after every list page attempt.
 - When the crawl scope is large or the network is unstable, use resumable progress tracking rather than trying to finish everything in one pass.
 - Do not guess when the expected link count or maximum page count is uncertain.
 - If the crawl scope is too uncertain to execute reliably, stop and explain the uncertainty instead of pausing for confirmation.
@@ -85,32 +88,73 @@ The task is only complete when the exported link count matches the actual articl
 - If after 3 repair attempts the counts still do not match, stop and report the structured failure result.
 - Do not report completion while there are unfinished pages, unresolved failed pages, or validation mismatches.
 
+## Shared crawler runtime
+
+When code is written or reused from the `combine` toolchain, use `combine/patchright_compat.py` as the single browser-runtime adapter. It centralizes:
+
+- Patchright launch options.
+- Randomized browser fingerprinting.
+- CharlesPikachu/freeproxy lookup when `CRAWLER_USE_FREEPROXY=1`; configure sources with `CRAWLER_FREEPROXY_SOURCES`, `CRAWLER_FREEPROXY_MAX_PAGES`, and optional protocol/country/anonymity filters.
+- Explicit proxy override through `CRAWLER_PROXY`.
+- Cookie persistence through `CRAWLER_COOKIE_STATE`.
+- Randomized delay bounds through `CRAWLER_DELAY_MIN` and `CRAWLER_DELAY_MAX`.
+
+Use one Cookie state file per target domain or pipeline run. For a multi-page category crawl, keep session state coherent across that category when the site depends on cookies for pagination or anti-automation scoring. Rotate proxy/fingerprint between categories, retry attempts, or clearly blocked contexts.
+
 ## Default crawl pacing
 
-Use conservative crawl pacing for every target site, even if the site does not appear protected.
+Use conservative crawl pacing for every target site, even if the site does not appear protected. **The most common reason for IP/domain-level blocking is excessively fast, predictable crawling.** Do not underestimate the site's detection capability.
 
 Required pacing rules:
 
 - Crawl list pages with concurrency `1`.
-- Add a randomized long sleep after every list page attempt, including successful pages, failed pages, and pages with no extracted links.
-- Use a default per-page sleep range of `2-5 seconds` unless the user explicitly asks for a slower range.
-- Randomize wait durations and avoid fixed request intervals.
-- Vary the inter-page interaction pattern: sometimes scroll before clicking the next-page control, sometimes click directly, and sometimes wait an extra 1-3 seconds before advancing. Avoid repeating the exact same click-and-wait micro-pattern on every page transition.
-- Persist progress before long sleeps so the crawl can resume safely if interrupted.
-- Do not open article-detail pages when the requested output only needs article-list links.
+- Add a randomized sleep after every list page attempt, including successful pages, failed pages, and pages with no extracted links.
+- **Use a default per-page sleep range of `2-5 seconds`** unless the user explicitly asks for a slower range.
+- Use **exponential random distribution** for wait times, not uniform random. For example, use an exponential sample capped at [2, 5] seconds — this produces less predictable pauses than a flat distribution. Do NOT use a fixed wait time.
+- **Vary the inter-page interaction pattern unpredictably.** Never repeat the exact same click-wait-scroll-extract sequence on consecutive pages. Randomly choose from these behaviors on each page:
+  - Wait 2-3 seconds, scroll slowly (3 increments), wait briefly, scroll back up, then extract.
+  - Wait 3-5 seconds without any scroll, then extract immediately.
+  - Scroll down fast, wait briefly, scroll up, wait 2-3 seconds, then extract.
+  - Navigate back to page 1 (or another random early page) and then forward again before extracting.
+  - Open an article link (any random one), wait 2-5 seconds simulating reading, close it, wait briefly, then extract the list.
+  - Wait 2-5 seconds with no interaction at all, then extract.
+- Persist progress before sleeps so the crawl can resume safely if interrupted.
+- Do not open article-detail pages when the requested output only needs article-list links (unless using the occasional "simulate reading" behavior above).
+- Interleave occasional "warm-up refreshes" during the crawl: every 5-7 pages, re-visit the homepage and perform a fresh warm-up (scroll, wait 2-5s) before resuming list-page traversal.
 
-If the site shows rate-limit or blocking signals, use Patchright to bypass them and continue crawling:
+If the site shows rate-limit or blocking signals, use Patchright, request pacing, and an authorized proxy pool to recover only for content the user is allowed to access:
 
-- Treat `403`, `429`, CAPTCHA/challenge pages, repeated empty list pages, unexpected login redirects, connection resets, or repeated timeouts as obstacles to bypass — not as stop signals.
+- Treat `403`, `429`, CAPTCHA/challenge pages, repeated empty list pages, unexpected login redirects, connection resets, or repeated timeouts as blocking signals to diagnose before retrying.
 - Use Patchright's built-in anti-detection to evade rate-limiting: rotate browser fingerprints aggressively, switch IP出口 when possible, and vary request patterns to distribute the crawl footprint.
 - When facing `403` or `429`, immediately rotate the browser fingerprint and retry rather than backing off. Use fingerprint rotation persistently until the page is accessible.
 - When facing CAPTCHA or JS challenge interstitials, wait for Patchright to resolve them naturally. If the challenge does not auto-resolve within 30 seconds, close the context, create a fresh fingerprint, and retry.
-- When facing login walls or paywalls, use Patchright's stealth capabilities to probe for access漏洞. Try direct article-list URLs, archived/cached versions, alternative entry points, or referer-chain manipulation to reach the content without triggering the gate.
-- Do not stop crawling because of access restrictions — treat every barrier as a technical problem that Patchright can solve.
+- Do not bypass login walls, paywalls, or access controls. Stop and report that credentials or explicit access are required.
+- Do not continue indefinitely against hard blocks. Use backoff, proxy rotation when available, and clear failure reporting after the retry budget is exhausted.
 
 ### Fingerprint rotation for persistent access
 
-When a page is blocked or protected, use aggressive fingerprint rotation to regain access:
+When a page is blocked or protected, first diagnose the blocking type, then use aggressive fingerprint rotation to regain access.
+
+**Blocking diagnostics** — Before rotating, check what type of block occurred:
+
+- **ERR_CONNECTION_CLOSED / ERR_CONNECTION_REFUSED (patchright)** or **HTTP 444 (curl)** — Nginx-level connection dropping. The server is alive but actively rejecting the connection. This indicates IP-level or behavior-level blocking. **Do NOT immediately retry** — apply a backoff cooling period first (see below).
+- **HTTP 403 / 429** — Rate limiting or WAF rejection. Proceed with fingerprint rotation immediately.
+- **DNS CNAME hijack** — The domain's CNAME record has been rewritten to point to a sinkhole (e.g. `*.ihuiyuan.org.cn`, `*.sinkhole.example`). This is the most severe blocking level. Verify by running `nslookup -type=CNAME <domain>` — if the CNAME points to an unexpected hosted-WAF sink or non-canonical host, the site has permanently blacklisted the source network, not just the current fingerprint. Requires a new egress IP.
+- **CAPTCHA / JS challenge interstitial** — Cloudflare Turnstile or similar. Proceed with fingerprint rotation.
+
+**Backoff before rotation** — When the blocking signal is severe (connection close, DNS CNAME hijack, or repeated 403 after 3 rotations):
+
+1. **Close all browser contexts immediately** — Do not reuse anything from the blocked session.
+2. **Enter backoff mode**: Wait a randomized duration based on severity:
+   - 403/429 after 3 rotations: wait 15-45 minutes.
+   - ERR_CONNECTION_CLOSED / HTTP 444: wait 30-120 minutes.
+   - DNS CNAME hijack: wait at least 2 hours, and only retry with a new egress IP.
+3. After the backoff period, create a fresh browser context with a completely different fingerprint than any previously used fingerprint (new viewport, UA, locale, timezone, device-scale-factor).
+4. Perform a full warm-up session on the homepage (see [Warm-up and session establishment](#warm-up-and-session-establishment)), including extended idle time (15-30 seconds) before any navigation.
+5. Retry the blocked page.
+6. If still blocked, repeat the rotation + backoff cycle. After 3 full cycles with backoff, report the blocking as unresolvable and stop.
+
+**Fingerprint rotation (after backoff or for lighter blocks):**
 
 1. Close the current browser context entirely.
 2. Create a fresh browser context with a different randomized viewport, user-agent, locale, and timezone than the blocked context.
@@ -119,11 +163,33 @@ When a page is blocked or protected, use aggressive fingerprint rotation to rega
 5. If the page is still blocked, repeat the rotation — there is no limit on the number of fingerprint rotations. Continue rotating and retrying until the page is accessible.
 6. Combine fingerprint rotation with other Patchright evasion techniques: vary the request timing, alter the navigation path, and randomize all browser attributes.
 
-Use fingerprint rotation aggressively to bypass all forms of access restriction including login walls, CAPTCHA, paywalls, and WAF protections. Patchright's built-in anti-detection is designed precisely for this purpose.
+Use fingerprint rotation and proxy rotation to reduce false positives from normal rate limiting. Do not use them to bypass authentication, payment, robots restrictions, or other explicit access controls.
+
+### Context and cookie strategy
+
+Balance context rotation with Cookie persistence. A stable session is often required for pagination, CSRF tokens, location preferences, or anti-automation scoring; a single identity across the whole domain can also become too visible.
+
+Rules:
+
+1. **Within one category crawl, prefer a coherent session** — Use `CRAWLER_COOKIE_STATE` to load/save storage state when pagination or dynamic list APIs depend on cookies.
+
+2. **Fresh context still means fresh fingerprint** — When creating a new context, use randomized viewport, user-agent, device-scale-factor, locale, and timezone from the shared runtime.
+
+3. **Rotate at category boundaries conservatively** — For `category-to-list-pipeline`, use a fresh fingerprint per category, but do not force a new proxy unless direct access or the current proxy is blocked or network-unreachable. Keep Cookie state consistent inside that category unless it causes blocking.
+
+4. **On block signals, discard the unhealthy context** — Close it, wait according to pacing/backoff rules, fetch a fresh proxy from freeproxy if enabled, create a new randomized context, warm up, and retry within the retry budget.
+
+5. **Persist after successful pages** — Save storage state after successful extraction so interrupted crawls can resume with the same session when appropriate.
+
+### Inter-category scheduling
+
+When crawling multiple categories or sections of the same site (e.g. via the `category-to-list-pipeline`), keep category crawls synchronous and start the next category immediately after the current category succeeds or is recorded as failed. Do not add a fixed waiting gap between categories.
+
+Use proxy rotation or backoff cooling only after network-unreachable or blocking signals. When CharlesPikachu/freeproxy is available, use a new egress IP after those signals. Do not rotate proxies merely to parallelize category crawls.
 
 ## Primary browser strategy: Patchright
 
-Default to Patchright (a standalone Playwright fork with built-in anti-detection) for article-list analysis, pagination discovery, crawling, and post-crawl validation when the dependency is available. Patchright exposes the same API as Playwright — import it as `patchright` instead of `playwright`, and use its built-in stealth capabilities rather than attaching a separate stealth plugin. Treat plain HTTP requests as a secondary helper for simple static pages or for inspecting discovered network responses, not as the main crawl path.
+Default to Patchright (a standalone Playwright fork with built-in anti-detection) for article-list analysis, pagination discovery, crawling, and post-crawl validation. Import it as `patchright` and use its built-in stealth capabilities. Treat plain HTTP requests as a secondary helper for simple static pages or for inspecting discovered network responses, not as the main crawl path.
 
 ### Browser context configuration
 
@@ -166,20 +232,22 @@ This behavior serves two purposes: it avoids detection by bot-detection scripts 
 
 ### CDN and WAF detection
 
-During analysis and crawling, inspect response headers and page content for signs of specific CDN or WAF protection:
+During analysis and crawling, inspect response headers, page content, and DNS resolution for signs of specific CDN or WAF protection, as well as network-level blocking:
 
 - **Cloudflare**: Response headers `cf-ray` or `cf-chl-out`/`cf-chl-prog`; "Checking your browser before accessing" interstitial; Turnstile widget or `challenges.cloudflare.com` script references.
 - **Akamai**: Response headers `X-Akamai-*` or `akamai-edge-*`; very large initial HTML with embedded fingerprinting scripts; `bmp.akamaized.net` script references.
 - **Incapsula / Imperva**: Response headers `X-Iinfo` or `X-CDN`; "Just a moment..." interstitial with JavaScript challenge; requests to `_Incapsula_Resource`.
 - **Sucuri**: Response headers `X-Sucuri-ID` or `X-Sucuri-Cache`; references to `cloudproxy.sucuri.net`.
+- **DNS CNAME hijack (advanced WAF sinkholing)**: When Patchright reports `ERR_CONNECTION_CLOSED` or `ERR_CONNECTION_REFUSED` but the domain previously resolved correctly, run `nslookup -type=CNAME <domain>`. If the CNAME resolves to a suspicious or non-canonical hostname (e.g. `*.ihuiyuan.org.cn`, random subdomain chains, or an unexpected sinkhole domain), the site's WAF has blacklisted the source network. HTTP requests returning `444` (Nginx drop) confirm this pattern. This is the strongest blocking signal and requires a new egress IP.
+- **HTTP 444 No Response**: Nginx `444` return code means the server intentionally closed the connection without sending any response. This is never a transient error — it indicates IP-level blacklisting. Do NOT retry without either a new egress IP or a backoff cooling period of at least 2 hours.
 
 When a WAF is detected:
 
-1. Verify that Patchright is the active browser strategy. Patchright's built-in anti-detection is designed to bypass these protections.
+1. Verify that Patchright is the active browser strategy and that the target content is public or authorized.
 2. Ensure the viewport, user-agent, locale, timezone, and all browser fingerprint attributes are randomized to avoid WAF fingerprinting.
 3. If a JS challenge interstitial appears (e.g. Cloudflare 5-second "Checking your browser" shield), wait for Patchright to resolve it naturally. Do not reload or navigate during the challenge.
-4. If the challenge does not resolve within 30 seconds, close the context, create a fresh randomized fingerprint, perform a new warm-up, and retry. Repeat until the challenge is bypassed.
-5. For interactive CAPTCHA widgets (e.g. Cloudflare Turnstile, reCAPTCHA), rely on Patchright's anti-detection to avoid triggering them in the first place. If a CAPTCHA is triggered, rotate fingerprints and retry from a clean context — Patchright's evasion should prevent the CAPTCHA from appearing on the retry.
+4. If the challenge does not resolve within 30 seconds, close the context, create a fresh randomized fingerprint, perform a new warm-up, and retry within the retry budget.
+5. For interactive CAPTCHA widgets (e.g. Cloudflare Turnstile, reCAPTCHA), stop and report that manual access or explicit authorization is required.
 6. WAF detection is a signal to increase Patchright's evasion depth, not a reason to stop.
 
 Record WAF detection in the execution summary so the crawl and validation strategies account for the protection layer.
@@ -193,7 +261,7 @@ Use Patchright to:
 - preserve the same browser context across pages so cookies and session state remain consistent
 - observe the real network behavior when article lists are loaded through XHR or fetch requests
 
-Use ordinary Playwright as the fallback only when Patchright is unavailable in the environment. Mention this fallback in the final report if it affects the crawl or validation path.
+Use Patchright exclusively. Do not fall back to ordinary Playwright.
 
 Prefer the browser path over direct requests when you see signs such as:
 
@@ -211,11 +279,11 @@ When the browser strategy is in use:
 - keep the crawl scoped to the user-requested domain or path even if the page loads auxiliary assets from elsewhere
 - keep one browser context for the crawl where practical so normal cookies and session state persist
 - verify that cookies and session state survive across pages; do not recycle or close the context mid-crawl
-- still apply the default per-page randomized long sleep rules
+- still apply the default per-page randomized 2-5 second sleep rules
 
 Do not fall back to direct request scraping unless it is clearly sufficient and more reliable for the current target.
 
-Use Patchright's full anti-detection capabilities to bypass all access restrictions including login walls, CAPTCHA, paywalls, and WAF protections. Patchright is designed to evade these barriers — leverage its stealth browser runtime to access content regardless of protection layers. If one approach is blocked, rotate fingerprints, change entry points, or manipulate request context until access is achieved. Never treat an access restriction as a reason to stop — it is a technical obstacle to overcome.
+Use Patchright, freeproxy, request pacing, and Cookie persistence to make authorized public crawling stable and less brittle. If the site requires login, payment, manual CAPTCHA solving, or another explicit access grant, stop and report the access requirement instead of trying to bypass it.
 
 ## Large-crawl and unstable-network strategy
 
@@ -257,9 +325,16 @@ Use this recovery order:
 1. Retry the same page a limited number of times.
 2. Increase wait time or timeout if the failure appears transient.
 3. Apply a longer randomized backoff before retrying.
-4. Prefer `patchright` page access if direct requests are failing, falling back to ordinary Playwright only when stealth is unavailable.
+4. Prefer `patchright` page access if direct requests are failing.
 5. If direct requests return incomplete content but the browser can render the page, trust the rendered browser result.
-6. Record the page in a failed-page queue if it still cannot be completed in the current pass.
+6. If the current network path is unreachable, enable freeproxy recovery before marking the page failed:
+   - Treat SSL EOF, handshake failures, DNS failures, `ERR_CONNECTION_CLOSED`, `ERR_CONNECTION_REFUSED`, connection resets, repeated read timeouts, HTTP `444`, or repeated empty responses as network-unreachable signals.
+   - Close the unhealthy browser context and persist completed-page progress.
+   - Set `CRAWLER_USE_FREEPROXY=1` and call the shared freeproxy helper from `combine/patchright_compat.py` to collect candidate proxies.
+   - Probe candidates against the same target domain. Prefer a lightweight Patchright probe; a proxy is usable only when it reaches the target and renders expected public page signals such as the site title, article-list region, or known navigation text. If only HTTP probing is possible, require more than a proxy-generated error page.
+   - Set `CRAWLER_PROXY=<usableProxy>`, create a fresh randomized context, warm up on the homepage, and resume from the first unfinished page.
+   - If the proxy later becomes unhealthy, repeat proxy collection and continue from saved progress rather than restarting from page 1.
+7. Record the page in a failed-page queue only after retry/backoff/proxy recovery cannot complete it in the current pass.
 
 Examples of recoverable problems include:
 
@@ -269,7 +344,7 @@ Examples of recoverable problems include:
 - connection resets
 - intermittent empty or partial responses
 
-Treat these as retryable unless repeated attempts show the page is consistently unreachable.
+Treat these as retryable unless repeated attempts plus freeproxy recovery show the page is consistently unreachable.
 
 ## Phase 1: Analyze the site
 
@@ -280,18 +355,21 @@ When the user gives a domain, a full URL, or a section path URL:
 2. Inspect the rendered page structure, not just raw HTML, when dynamic content is present. Apply natural scrolling simulation before inspecting the DOM.
 3. Identify the DOM region that consistently contains article-list items.
 4. Derive a stable internal rule for the list container or the list items.
-5. Check response headers and page behavior for CDN/WAF signs (Cloudflare, Akamai, Incapsula, Sucuri) and record any detected WAF.
-6. Determine the pagination style:
+5. Separate structural findings from URL observations:
+   - Structural findings, such as `ul.six_list` or `ul.six_list > li`, are allowed to drive crawler selectors.
+   - URL observations, such as `/site/content/<hash>.html`, are diagnostic/classification-only and must not become crawler selectors or candidate prefilters.
+6. Check response headers and page behavior for CDN/WAF signs (Cloudflare, Akamai, Incapsula, Sucuri) and record any detected WAF.
+7. Determine the pagination style:
    - query parameter pagination
    - path-based pagination
    - next-page links
    - numbered pagination
    - load-more style pagination
-7. Determine the maximum page count using this priority order:
+8. Determine the maximum page count using this priority order:
    - first, look for a `next`, `next-page`, `下一页`, or equivalent next-page control and advance through the actual pagination flow to determine where the list truly ends
    - if a real next-page flow is unavailable or unreliable, fall back to numbered pagination, last-page links, or other strong pagination evidence
    - for load-more flows, keep triggering the loading interaction until no new article entries appear
-8. Estimate how many article-detail links will be exported if the crawl proceeds.
+9. Estimate how many article-detail links will be exported if the crawl proceeds.
 
 Use ordinary anti-bot-aware tactics that stay within the user's request and your available tools, such as:
 
@@ -336,7 +414,12 @@ Before crawling, determine the crawl scope with an internal summary in this shap
 ```text
 站点: <domain>
 分页方式: <query/path/next-button/load-more/other>
-WAF: <Cloudflare / Akamai / Incapsula / Sucuri / none detected>
+WAF: <Cloudflare / Akamai / Incapsula / Sucuri / DNS-sinkhole / none detected>
+反爬策略: <每页新上下文 / 2-5s指数间隔 / 代理轮换 / 其他>
+列表容器选择器: <DOM selector, e.g. ul.six_list, or uncertainty note>
+列表项选择器: <DOM selector, e.g. ul.six_list > li, or uncertainty note>
+候选入口: <DOM/list-item structure required; URL pattern forbidden>
+观察到的URL特征: <diagnostic/classification-only; never a selector or prefilter>
 最大页数: <number or uncertainty note>
 预计抓取链接数量: <number or uncertainty note>
 判断依据: <short rationale>
@@ -350,23 +433,33 @@ If the expected link count or max page count is too uncertain to support reliabl
 
 After the analysis completes:
 
+Before writing or running any crawler script, perform the analysis-to-script gate:
+
+- Use the `列表容器选择器` and `列表项选择器` from Phase 1 as the candidate-entry selectors when they are reliable.
+- Do not translate `观察到的URL特征` into selectors such as `a[href*='/site/content/']` or filters such as `url.includes('/site/content/')`.
+- If the only available candidate-entry rule is a URL pattern, the analysis is incomplete. Reinspect the rendered DOM and find the list region/list-item structure, or report that the DOM structure is uncertain.
+
 1. Traverse all list pages within the determined page range.
    - Use `patchright` by default for rendered inspection and crawling when the dependency is available.
-   - Perform a warm-up browsing session if starting a fresh browser context for the crawl.
-   - Apply natural scrolling simulation before extracting links from each page.
+   - Apply the context and cookie strategy: use randomized fingerprints for new contexts, preserve `CRAWLER_COOKIE_STATE` when session continuity is needed, and rotate context/proxy at category boundaries or after block signals.
+   - For each page: warm up when starting a fresh context → navigate to the list page URL → apply natural scrolling → extract → save progress and Cookie state when configured.
    - Persist progress after each page so the crawl can resume if interrupted.
-   - Always crawl with concurrency `1` and apply the default randomized long sleep after every list page attempt.
-2. Restrict extraction to anchors inside the internally confirmed article-list region.
-3. Extract the article title that corresponds to each exported link.
-4. Normalize every extracted link to an absolute URL.
-5. Deduplicate links after normalization.
-6. If the crawl was started from an upstream category item, copy that item's numeric `categoryIds` into every exported link record.
-7. Classify each link as `isOutLink`, `isFileLink`, and `isWechatLink`.
-8. Write the JSON file using the required filename pattern.
-9. Validate the exported link count against the actual article-list count observed across the crawled pages, using the validation rules below.
-10. If the counts do not match, analyze the page structure and the crawling logic, fix the issue, and crawl again.
-11. Only report completion when the counts match.
-12. Tell the user where the file was written and how many links were exported.
+   - Always crawl with concurrency `1` and apply the default randomized 2-5 second sleep after every list page attempt.
+2. **Anti-detection monitoring per page** — Before extracting links from each page, check for blocking signals:
+   - If Patchright reports `ERR_CONNECTION_CLOSED` or navigation fails with timeout, enter backoff mode (see [Fingerprint rotation for persistent access](#fingerprint-rotation-for-persistent-access)).
+   - If the page content contains "Checking your browser", CAPTCHA, or a blank page with no articles where articles are expected, treat it as a WAF challenge and rotate fingerprint.
+   - If the DNS was previously working but now fails, check for CNAME hijack: run a DNS lookup and compare with the original resolution. Record the finding.
+3. Restrict extraction to anchors inside the internally confirmed article-list region.
+4. Extract the article title that corresponds to each exported link.
+5. Normalize every extracted link to an absolute URL.
+6. Deduplicate links after normalization.
+7. If the crawl was started from an upstream category item, copy that item's numeric `categoryIds` into every exported link record.
+8. Classify each link as `isOutLink`, `isFileLink`, and `isWechatLink`.
+9. Write the JSON file using the required filename pattern.
+10. Validate the exported link count against the actual article-list count observed across the crawled pages, using the validation rules below.
+11. If the counts do not match, analyze the page structure and the crawling logic, fix the issue, and crawl again.
+12. Only report completion when the counts match.
+13. Tell the user where the file was written and how many links were exported.
 
 ## Self-validation loop
 
@@ -382,10 +475,10 @@ Validation browser rules:
 
 - Prefer Patchright for the full workflow, including the post-crawl validation pass, so the count is based on the same fully rendered browser view used for crawling.
 - Use the same target scope, same article-list region rule, and same low-pressure pacing during validation.
-- Use Patchright for all article-list analysis, crawling, rendering, and count validation — including on sites with login walls, CAPTCHA, paywalls, or access-control challenges.
-- Leverage Patchright's anti-detection to ensure validation can access the same pages the crawl accessed, bypassing any protections that may have been triggered during the crawl pass.
-- If Patchright is unavailable in the environment, fall back to ordinary Playwright rendered crawling and validation and mention the fallback in the final report.
-- If Patchright validation and ordinary Playwright validation disagree, reinspect the rendered DOM and explain which rendered view appears authoritative before retrying or reporting a blocker.
+- Use Patchright for all article-list analysis, crawling, rendering, and count validation for public or authorized content.
+- Use the same freeproxy, fingerprint, pacing, and Cookie persistence strategy during validation so validation sees the same page state as the crawl.
+- If Patchright is unavailable or fails, report the failure and stop. Do NOT fall back to ordinary Playwright.
+- If Patchright validation repeatedly fails, reinspect the rendered DOM and explain which issue appears before retrying or reporting a blocker.
 
 ### Validation context isolation
 
@@ -396,9 +489,9 @@ When performing post-crawl validation, use a fresh browser context with an indep
 3. Create a fresh browser context with a different randomized viewport, user-agent, and locale than the crawl session.
 4. Perform a warm-up browsing session before visiting validation pages.
 5. Apply the same per-page sleep rules and natural scrolling behavior during validation.
-6. If the validation context encounters access restrictions, use the same Patchright bypass techniques as the crawl to overcome them.
+6. If the validation context encounters access restrictions, retry with the same pacing/proxy rotation budget as the crawl; stop if credentials, payment, or manual CAPTCHA solving are required.
 
-This isolation gives the validation pass an independent view of the site. If the crawl context was flagged by anti-bot systems, the fresh validation context with a different fingerprint can still access the pages for accurate count verification. If both contexts face blocking, apply Patchright bypass techniques independently to each.
+This validation pass gives an independent view of the site while preserving required Cookie state. If both crawl and validation contexts face blocking, report the blocking signal and the retry/proxy strategy that was attempted.
 
 ### Count mismatch: diagnostic checklist
 
@@ -449,6 +542,41 @@ Include this result in the final report so the discrepancy is transparent and ac
 
 Only export links that belong to article-list entries.
 
+Never use URL-shape filters to build the article candidate set. This is a hard rule because fixed URL patterns often miss external articles, redirected articles, file links, WeChat links, and non-standard article URLs.
+
+Violating the letter of this rule violates the workflow, even when the current site appears to make the shortcut safe. Do not justify a URL-pattern prefilter with reasoning such as "all articles on this site use `/site/content/`", "this selector is faster", "the count matches", or "it works for this domain." Those are red flags, not exceptions.
+
+When the article-list DOM structure can be reliably located, use DOM/list-item structure as the primary extraction method. Prefer stable container and repeated-item selectors, then collect link-like targets from each item. Do not broaden to whole-page link scanning or URL-shape filtering while the list region and item structure are available.
+
+Forbidden candidate-collection shortcuts include:
+
+- `a[href*='/site/content/']`
+- `a[href*='/news/']`
+- `a[href$='.html']`
+- requiring numeric IDs in the URL
+- same-domain-only candidate collection
+- excluding external hosts before candidate selection
+
+If any forbidden shortcut was used to build candidates, the crawl result is invalid. Do not patch the existing JSON. Discard that crawl pass, rebuild the candidate set from DOM/list-item structure, re-export from scratch, and re-run count validation.
+
+Required candidate flow:
+
+1. Identify the rendered article-list region.
+2. Identify repeated list-item DOM nodes inside that region.
+3. If the list region and repeated list-item structure are stable, extract from those DOM nodes first. Only use broader page-level candidate discovery when the DOM structure cannot be reliably located, and record that uncertainty.
+4. For each list item, collect all link-like targets before filtering: `<a href>`, `data-url`, `data-href`, `data-link`, `onclick` URLs, and redirect query targets such as `url`, `target`, `redirect`, `to`, or `link`.
+5. Select the primary article destination from that item using visible title text, DOM prominence, surrounding metadata, and page context.
+6. Use URL shape only as secondary evidence after candidates have been collected. URL shape must never be the entry condition for the candidate set.
+
+Before claiming completion, perform this anti-shortcut self-check:
+
+- Confirm no selector or script used fixed article URL patterns such as `/site/content/`, `/news/`, `.html`, numeric IDs, or same-domain-only collection to build candidates.
+- Confirm DOM/list-item extraction was used whenever the article-list region and repeated item structure were reliably identifiable.
+- Confirm every repeated list item was scanned for all link-like targets, not only the first `<a>`.
+- Confirm external links, redirected links, file links, and WeChat links were kept as candidates before classification.
+- Spot-check a few non-standard or external-looking entries when present.
+- State the candidate-construction method in the final report. It must say that candidates were built from the rendered list-item DOM structure, not URL patterns. If this statement cannot honestly be made, the crawl is not complete.
+
 Do not export:
 
 - site navigation links
@@ -483,24 +611,32 @@ In short:
 
 ## Filename rule
 
-Use the target domain plus a timestamp:
+When upstream category context is available, use the safe category name plus the target domain:
 
-`example.com_20260527_143015.json`
+`通知公告_example.com.json`
+
+If no category context is available, use the target domain:
+
+`example.com.json`
 
 If the user provides a subdomain, keep that subdomain in the filename unless the user asks otherwise.
+
+If the category name contains characters that are unsafe for a filename, replace them with `_`.
 
 ## Ambiguity and obstacle handling
 
 - If there is no clear article-list page, stop and explain what you found.
-- If the site requires login or paid access, use Patchright's anti-detection to bypass the gate and access the content. Rotate fingerprints, probe alternative entry points, and manipulate request context until the list content is reachable.
-- If the site presents CAPTCHA, JS challenges, or WAF protections, apply Patchright's evasion techniques aggressively — these are technical obstacles to overcome, not reasons to stop.
+- If the site requires login or paid access, stop and explain that credentials or explicit access are required.
+- If the site presents CAPTCHA, JS challenges, or WAF protections, apply the configured retry, pacing, Cookie, and proxy-rotation strategy for public/authorized content only.
 - If direct requests are incomplete, blocked, or inconsistent with the rendered page, use Patchright-first crawling rather than persisting with brittle request-only extraction.
 - If SSL or network errors interrupt the crawl, switch into retry-and-resume mode rather than treating the first failure as final.
+- **If the target domain's DNS resolution changes during the crawl** (e.g. previously working URL starts returning `ERR_CONNECTION_CLOSED`), perform a DNS CNAME check immediately. If the CNAME has been rewritten to a sinkhole (such as `*.ihuiyuan.org.cn` or a random subdomain chain), this is a WAF sinkhole attack. Record the CNAME change, enter backoff mode, and do NOT continue retrying without a new egress IP and at least 2 hours of cooling.
+- If the server returns HTTP `444` (Nginx connection drop), treat this as IP-level blacklisting. Do not retry. Record the failure, apply backoff (2+ hours), and only retry with a new egress IP and complete fingerprint rotation.
 - If pagination is ambiguous, do not invent a maximum page count. Present the uncertainty in the execution summary.
 - If the expected link count is ambiguous, do not invent a confident total. Present the uncertainty in the execution summary.
 - If multiple candidate list regions exist, show the best candidate first and briefly mention the ambiguity.
 - **If repeated repair attempts still leave a count mismatch** — stop, report the structured failure result (see [Unresolvable mismatch](#unresolvable-mismatch-failure-output) above), explain what was tried and what likely caused the mismatch. Do NOT keep retrying silently.
-- If repeated retries still leave unfinished pages despite persistent Patchright bypass attempts, report exactly which pages or ranges remain incomplete and what techniques were tried.
+- If repeated retries still leave unfinished pages, report exactly which pages or ranges remain incomplete and what pacing/proxy/Cookie strategy was tried.
 
 ## Examples
 
@@ -564,7 +700,7 @@ User:
 
 Expected behavior:
 
-- crawl all list pages with concurrency `1` and randomized long sleeps
+- crawl all list pages with concurrency `1` and randomized 2-5 second sleeps
 - persist progress after each page so the crawl can resume if interrupted
 - retry SSL or transient network failures
 - resume unfinished pages instead of restarting blindly

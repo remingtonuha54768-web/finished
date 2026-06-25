@@ -45,14 +45,25 @@ Example:
 
 ## Filename
 
-Use:
+When upstream category context is available, use:
 
-`<domain>_<YYYYMMDD_HHMMSS>.json`
+`<category>_<domain>.json`
 
 Examples:
 
-- `example.com_20260527_143015.json`
-- `news.example.com_20260527_143015.json`
+- `通知公告_example.com.json`
+- `政策法规_news.example.com.json`
+
+If no category context is available, use:
+
+`<domain>.json`
+
+Examples:
+
+- `example.com.json`
+- `news.example.com.json`
+
+If the category name contains characters that are unsafe for a filename, replace them with `_`.
 
 ## URL normalization
 

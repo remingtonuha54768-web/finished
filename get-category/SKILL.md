@@ -9,6 +9,21 @@ Use this skill to turn a website URL into category-link JSON, then automatically
 
 Before crawling any page, require an `appKey`. If the user invokes this skill without an `appKey`, ask for the `appKey` first and do not start crawling until the user provides it.
 
+## Browser runtime
+
+Use `../patchright_compat.py` as the shared browser runtime. It provides:
+
+- Patchright launch settings with the local Chromium executable when available.
+- Randomized browser fingerprint fields: viewport, user-agent, device scale factor, locale, timezone.
+- Optional CharlesPikachu/freeproxy integration through `CRAWLER_USE_FREEPROXY=1`, `CRAWLER_FREEPROXY_SOURCES`, `CRAWLER_FREEPROXY_MAX_PAGES`, and optional filter variables.
+- Optional explicit proxy through `CRAWLER_PROXY`, which overrides freeproxy.
+- Cookie persistence through `CRAWLER_COOKIE_STATE`.
+- Request frequency control through `CRAWLER_DELAY_MIN` and `CRAWLER_DELAY_MAX` (default `2-5` seconds).
+
+Use one cookie state file per domain or run. If the file exists, load it before navigation; after a successful rendered visit, save the updated storage state. This preserves session continuity without hardcoding cookies into scripts.
+
+If navigation fails with network-unreachable symptoms, do not stop after the first direct-access failure. Treat SSL EOF, handshake failures, DNS failures, `ERR_CONNECTION_CLOSED`, `ERR_CONNECTION_REFUSED`, connection resets, repeated read timeouts, HTTP `444`, or repeated empty responses as recoverable network failures. Enable `CRAWLER_USE_FREEPROXY=1`, collect candidate proxies through `patchright_compat.py`, probe them against the target domain, set `CRAWLER_PROXY=<usableProxy>` for the first proxy that renders expected public page signals, and retry category extraction with the same cookie state.
+
 First output:
 
 ```json
@@ -37,10 +52,12 @@ Matched output:
 1. Resolve the user's target URL and output paths. Default paths: `categories.json` and `matched_categories.json`.
 2. Confirm `appKey` is available before crawling. If it is missing, ask the user for `appKey` and stop until they provide it.
 3. Run `scripts/extract_links.py <url> -o candidate-links.json` to collect link candidates.
-   - The script uses **Patchright** (a Playwright fork with built-in anti-detection) by default.
+   - The script uses **Patchright** (a Playwright fork with built-in anti-detection).
+   - The script must import `patchright_compat.py` rather than constructing browser launch/context options inline.
+   - When `CRAWLER_USE_FREEPROXY=1`, the script obtains a proxy through CharlesPikachu/freeproxy and passes it to Patchright context creation.
    - Patchright renders the page in a real Chromium browser, so JavaScript-heavy SPAs, dynamic navigation, and lazy-loaded content are handled correctly.
    - The script performs a homepage warm-up, natural scrolling simulation, and randomized browser fingerprinting to evade bot detection.
-   - If Patchright is unavailable, pass `--no-browser` to fall back to a static `urllib` + `HTMLParser` fetch.
+   - The script applies controlled randomized sleeps and persists cookies when `CRAWLER_COOKIE_STATE` is set.
 4. Inspect the candidates and use model judgment to identify true category links.
 5. Normalize final URLs to absolute URLs, remove duplicates, and save only `{ "category", "url" }` objects.
 6. Read `reference-article.md`, then call `GET https://www.shanghuiyi.com/open/ai/article/categories?appKey=<appKey>` to fetch the category tree.
@@ -99,10 +116,12 @@ Matching rules:
 
 `scripts/extract_links.py` fetches a page and saves candidate links as JSON. It is only a candidate extractor — it does not decide which links are categories. Use the model to make the final decision from candidate text, URL shape, DOM location, and page context.
 
-**Default mode — Patchright browser rendering:**
+**Patchright browser rendering:**
 
 - Requires `patchright` installed: `pip install patchright && patchright install chromium`
 - Launches a headless Chromium browser with randomized fingerprint (viewport, user-agent, device scale factor, locale, timezone).
+- Uses `../patchright_compat.py` for browser launch, context options, proxy selection, cookie persistence, and delay bounds.
+- Supports CharlesPikachu/freeproxy by calling `BuildProxiedSession(...).refreshproxies()` and selecting one returned proxy.
 - Warms up by visiting the site homepage first to establish session cookies and a plausible Referer chain.
 - Waits for `networkidle` so JavaScript-rendered navigation and lazy-loaded content are fully present.
 - Simulates natural scrolling to avoid bot-detection heuristics.

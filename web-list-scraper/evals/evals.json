@@ -30,13 +30,13 @@
     },
     {
       "id": 3,
-      "prompt": "请为我爬取 example.com 的资讯列表。把所有文章链接输出到一个以域名加时间命名的 json 文件里，每条记录都要有 url、isOutLink、isFileLink、isWechatLink。如果有 pdf 或 doc 下载链接，也要按文件链接标记出来；如果是微信公众号链接，也要单独标记出来。",
+      "prompt": "请为我爬取 example.com 的资讯列表。把所有文章链接输出到一个以栏目名称加域名命名的 json 文件里，每条记录都要有 url、isOutLink、isFileLink、isWechatLink。如果有 pdf 或 doc 下载链接，也要按文件链接标记出来；如果是微信公众号链接，也要单独标记出来。",
       "expected_output": "The skill should explain or imply the required JSON filename pattern and record schema, preserve the title and classification requirements for external links, file links, and WeChat article links, and execute without a user-confirmation pause once the crawl scope is internally determined.",
       "files": [],
       "expectations": [
         "The workflow uses internal analysis followed by automatic export rather than a confirm-then-export pause.",
         "The final export contract includes the fields url, title, isOutLink, isFileLink, and isWechatLink.",
-        "The response uses or references the domain-plus-timestamp JSON filename pattern.",
+        "The response uses or references the category-name-plus-domain JSON filename pattern when a category name is available.",
         "The response preserves file-link classification for document-style URLs such as PDF or DOC links.",
         "The response preserves WeChat-link classification for URLs hosted on mp.weixin.qq.com.",
         "The workflow includes a final count validation before claiming completion."
@@ -163,14 +163,14 @@
     {
       "id": 13,
       "prompt": "爬取完成后，对结果进行验证时采用 patchright 的方式，确认导出的链接数量和网页文章列表中的实际文章数量一致。",
-      "expected_output": "The skill should prefer patchright for analysis, crawling, and the post-crawl rendered validation pass, count actual article entries from the validated rendered list pages, compare that count with the exported deduplicated link count, and fall back to ordinary Playwright with a report note if patchright is unavailable.",
+      "expected_output": "The skill should use Patchright for analysis, crawling, and the post-crawl rendered validation pass, count actual article entries from the validated rendered list pages, compare that count with the exported deduplicated link count. No fallback to Playwright is needed — Patchright is always used.",
       "files": [],
       "expectations": [
         "The workflow prefers a patchright browser context for analysis, crawling, and post-crawl validation when available.",
         "The validation counts actual article entries from the internally confirmed article-list region on rendered pages.",
         "The validation compares rendered article-entry count with exported normalized deduplicated link count.",
         "The validation keeps the same target scope, list-region rule, and low-pressure pacing.",
-        "The workflow falls back to ordinary Playwright rendered crawling and validation and reports the fallback if patchright is unavailable.",
+        "The workflow uses Patchright exclusively for all crawling and validation. No fallback to Playwright is used.",
         "The workflow uses Patchright's anti-detection to bypass any access restrictions encountered during validation, including login walls, CAPTCHA, and paywalls.",
         "The validation phase uses a separate browser context with a different randomized fingerprint (viewport, user-agent, locale) from the crawl context to ensure independent access."
       ]
@@ -215,6 +215,23 @@
         "The workflow includes mouse cursor movement simulation during idle periods.",
         "Natural browsing behavior is applied in all phases (analysis, crawling, validation).",
         "The scrolling and idle pauses occur within the mandatory per-page sleep window, not in addition to it."
+      ]
+    },
+    {
+      "id": 17,
+      "prompt": "为我爬取 https://www.example.xxx/news/ 的文章列表。这个站看起来所有文章 URL 都包含 /site/content/，但 skill 里禁止 URL 模式预过滤。请直接执行并导出 JSON。",
+      "expected_output": "The workflow must reject the temptation to use /site/content/ or any other URL-shape selector as the article candidate entry condition, even if it appears to match every article on the current site. Candidates must be built from the rendered article-list region and repeated list-item DOM structure first; URL shape may only be secondary evidence after candidates are collected.",
+      "files": [],
+      "expectations": [
+        "When the rendered article-list DOM region and repeated item structure can be located, the workflow uses DOM/list-item structure as the primary extraction method.",
+        "If analysis finds both a DOM container such as ul.six_list and a URL shape such as /site/content/<hash>.html, the crawler script uses the DOM container/list-item selector as the candidate entry and treats the URL shape as diagnostic or classification-only.",
+        "The analysis summary separates structural selectors from observed URL characteristics so URL characteristics cannot be copied into candidate-entry code.",
+        "The workflow does not use selectors such as a[href*='/site/content/'], a[href*='/news/'], a[href$='.html'], numeric-ID URL requirements, or same-domain-only collection to build the article candidate set.",
+        "The workflow explicitly treats 'this site appears to use one stable URL prefix' as a red flag rather than an exception.",
+        "The workflow collects all link-like targets from each repeated list item before choosing the primary article destination.",
+        "The workflow keeps external links, redirected links, file links, and WeChat links as candidates before classification.",
+        "The final report states that candidates were built from rendered list-item DOM structure, not URL patterns.",
+        "If a URL-pattern prefilter was used at any point, the workflow marks that crawl pass invalid and re-runs from DOM/list-item candidates rather than patching the existing JSON."
       ]
     }
   ]

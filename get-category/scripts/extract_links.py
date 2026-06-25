@@ -8,15 +8,19 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Iterable
 from urllib.parse import urljoin, urldefrag, urlparse
-from urllib.request import Request, urlopen
 
-try:
-    from patchright.async_api import async_playwright
+from patchright.async_api import async_playwright
 
-    HAS_PATCHRIGHT = True
-except ImportError:
-    async_playwright = None  # type: ignore[assignment]
-    HAS_PATCHRIGHT = False
+COMBINE_ROOT = Path(__file__).resolve().parents[2]
+if str(COMBINE_ROOT) not in sys.path:
+    sys.path.insert(0, str(COMBINE_ROOT))
+
+from patchright_compat import (  # noqa: E402
+    browser_launch_args,
+    new_context_args,
+    random_delay_seconds,
+    save_cookie_state,
+)
 
 SKIP_SCHEMES = ("javascript:", "mailto:", "tel:", "sms:", "data:")
 LOCATION_TAGS = ("nav", "header", "footer", "aside", "main")
@@ -105,23 +109,6 @@ def dedupe_links(links: Iterable[dict[str, str]]) -> list[dict[str, str]]:
     return unique
 
 
-def _fetch_html_static(url: str, timeout: int = 20) -> str:
-    """Fetch page HTML via plain HTTP request (no JS rendering)."""
-    request = Request(
-        url,
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/125.0 Safari/537.36"
-            )
-        },
-    )
-    with urlopen(request, timeout=timeout) as response:
-        content_type = response.headers.get("content-type", "")
-        charset_match = re.search(r"charset=([\w.-]+)", content_type, re.I)
-        charset = charset_match.group(1) if charset_match else "utf-8"
-        return response.read().decode(charset, errors="replace")
 
 
 def save_candidates(candidates: list[dict[str, str]], output_path: Path) -> None:
@@ -175,7 +162,7 @@ async def _warm_up(page, domain: str) -> None:
         # Warm-up is best-effort; proceed even if the homepage is unreachable.
         return
 
-    await asyncio.sleep(random.uniform(3, 8))
+    await asyncio.sleep(random_delay_seconds())
 
     # Gradual scroll down
     await page.evaluate("window.scrollBy(0, 300)")
@@ -214,25 +201,11 @@ async def extract_candidates_patchright(url: str, timeout: int = 30) -> list[dic
     Returns the same ``[{text, url, location}, ...]`` shape as the static
     ``extract_candidates()`` parser so downstream tooling is unchanged.
     """
-    if not HAS_PATCHRIGHT:
-        raise RuntimeError(
-            "patchright is not installed. Install it with: pip install patchright\n"
-            "Then run: patchright install chromium\n"
-            "Or use --no-browser for static HTML fallback."
-        )
-
     domain = urlparse(url).netloc
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-
-        context = await browser.new_context(
-            viewport=_random_viewport(),
-            user_agent=_random_user_agent(),
-            device_scale_factor=_random_dsf(),
-            locale="zh-CN",
-            timezone_id="Asia/Shanghai",
-        )
+        browser = await p.chromium.launch(**browser_launch_args())
+        context = await browser.new_context(**new_context_args())
 
         page = await context.new_page()
 
@@ -250,6 +223,7 @@ async def extract_candidates_patchright(url: str, timeout: int = 30) -> list[dic
             # Phase 4 — grab the fully rendered HTML and feed it through the
             #          same deterministic parser used by the static path
             html = await page.content()
+            await save_cookie_state(context)
         finally:
             await browser.close()
 
@@ -265,9 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Fetch a page and save candidate links for category detection. "
-            "Uses Patchright (Playwright fork with anti-detection) by default "
-            "so JavaScript-heavy and mildly protected pages render correctly. "
-            "Pass --no-browser for a lightweight static-HTTP fallback."
+            "Uses Patchright (Playwright fork with anti-detection) for all crawling."
         )
     )
     parser.add_argument("url", help="Page URL to inspect")
@@ -278,29 +250,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Path for candidate link JSON",
     )
     parser.add_argument(
-        "--no-browser",
-        action="store_true",
-        help="Use static urllib fetch + HTMLParser instead of Patchright rendering",
-    )
-    parser.add_argument(
         "--timeout",
         type=int,
         default=30,
-        help="Page load timeout in seconds (Patchright mode only)",
+        help="Page load timeout in seconds",
     )
     args = parser.parse_args(argv)
 
-    if args.no_browser:
-        html = _fetch_html_static(args.url)
-        candidates = extract_candidates(html, args.url)
-    else:
-        try:
-            candidates = asyncio.run(
-                extract_candidates_patchright(args.url, timeout=args.timeout)
-            )
-        except RuntimeError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
+    try:
+        candidates = asyncio.run(
+            extract_candidates_patchright(args.url, timeout=args.timeout)
+        )
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     save_candidates(candidates, Path(args.output))
     print(f"Saved {len(candidates)} candidate links to {args.output}")
