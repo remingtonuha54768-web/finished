@@ -1,13 +1,13 @@
 ---
 name: category-to-list-pipeline
-description: Use when the user wants to identify website category links and crawl article-list links for each matched category, especially when connecting get-category output to web-list-scraper with categoryIds through a synchronous, resumable per-category crawl.
+description: Use when the user wants to identify website category links and crawl article-list links for each matched category, especially when connecting get-category output to web-list-scraper with categoryIds through parallel, resumable per-category subagent crawls.
 ---
 
 # Category To List Pipeline
 
-Use this skill to run a two-stage workflow: first get matched category links with `get-category`, then synchronously crawl each matched category with `web-list-scraper`.
+Use this skill to run a two-stage workflow: first get matched category links with `get-category`, then crawl each matched category with `web-list-scraper` by dispatching bounded parallel category subagents.
 
-The main agent coordinates and performs the category crawls in order. Do not dispatch parallel category subagents for this pipeline.
+The main agent coordinates pre-checks, allocates isolated per-category state, dispatches category crawl subagents, and merges their structured results. Run at most four category subagents at the same time.
 
 ## Runtime architecture
 
@@ -26,7 +26,7 @@ Configure the runtime with environment variables before running `get-category`, 
 | `CRAWLER_PROXY` | Optional explicit proxy, such as `http://host:port` or `socks5://host:port`; overrides freeproxy. |
 | `CRAWLER_COOKIE_STATE` | Path for persisted Patchright storage state. Use one file per domain or run. |
 | `CRAWLER_DELAY_MIN` / `CRAWLER_DELAY_MAX` | Randomized request-delay bounds in seconds; default `2` to `5`. |
-| `CATEGORY_PIPELINE_MAX_CONCURRENCY` | Deprecated. This pipeline crawls categories synchronously with effective concurrency `1`. |
+| `CATEGORY_PIPELINE_MAX_CONCURRENCY` | Optional maximum number of concurrent category subagents. Default `4`; cap any higher value at `4`. |
 
 The intended stack is:
 
@@ -74,18 +74,49 @@ If `appKey` is missing, ask for it first and do not start crawling.
    - If the pre-check used a fixed URL pattern to count article candidates, the pre-check result is invalid. Rerun the pre-check from rendered DOM/list-item structure before crawling the category.
    - This step is **mandatory**. Do not defer page-count detection to a later category crawl, as window-style pagination can be misread (e.g. only seeing pages 1-7 when 25 pages exist).
 6. Allocate one Cookie state file per matched category before crawling. Do not pre-allocate a different proxy for every category unless the current network path is already unhealthy.
-7. Crawl matched categories synchronously in file order with effective concurrency `1`.
+7. Crawl matched categories with category subagents, keeping at most four subagents active at once.
    - Use the pre-determined `totalPages` and `perPage`.
    - Iterate `for page in 1..totalPages` by constructing page URLs directly, rather than detecting pagination controls again during the crawl.
    - Persist progress after each page so a network failure can resume from the next unfinished page.
+   - Preserve `matched_categories.json` order when assigning stable filenames and manifest entries, even though category crawls complete out of order.
 8. Pass the category `url` as the crawl target and the numeric `categoryIds` as upstream category context.
 9. Ensure every exported article item includes the same `categoryIds` value.
 10. Write each category crawl to a separate output file so categories from the same domain cannot overwrite each other.
-11. Collect each category result and write `pipeline_manifest.json` after all synchronous category crawls complete.
+11. Collect each category subagent result and write `pipeline_manifest.json` after all category crawls complete or are recorded as failed.
 
-## Synchronous Category Crawl
+## Parallel Category Crawl
 
-Do not dispatch subagents for category crawls. Process exactly one matched category at a time in `matched_categories.json` order, and start the next category only after the current category succeeds or is recorded as failed in the manifest.
+Dispatch one subagent per matched category crawl. The main agent may start multiple category subagents concurrently, but must never exceed `min(4, matched category count, CATEGORY_PIPELINE_MAX_CONCURRENCY if set)` active category subagents.
+
+Each category subagent receives exactly one category crawl input and must return exactly one structured category result. Do not give a subagent responsibility for multiple categories unless there are no more than one active category task and the user explicitly asks to batch them.
+
+The main agent must:
+
+1. Complete the mandatory pre-check for every matched category before dispatching crawl subagents.
+2. Allocate a unique `cookieState`, `resumeState`, and article output filename for every category before dispatch.
+3. Dispatch category subagents in `matched_categories.json` order until the active-subagent limit is reached.
+4. Start the next queued category when any active category subagent returns.
+5. Preserve original category order in `pipeline_manifest.json` by sorting or indexing results with their pre-dispatch category index.
+6. Record subagent failures as failed category results and continue dispatching queued categories unless a permission-failure stop condition is met.
+
+Use a focused subagent prompt:
+
+```markdown
+Use `web-list-scraper` to crawl this one category only.
+
+Input:
+<category crawl input JSON>
+
+Constraints:
+- Use Patchright through `combine/patchright_compat.py`.
+- Set `CRAWLER_COOKIE_STATE` to the provided `cookieState`.
+- Set `CRAWLER_PROXY` only if `activeProxy` is provided or proxy recovery selects one.
+- Use the provided `totalPages` and `perPage`; do not rediscover pagination.
+- Persist progress to the provided `resumeState` after every page.
+- Add the provided numeric `categoryIds` to every exported article item.
+- Write only this category's article-list JSON under `outputDir`.
+- Return only the structured category result JSON.
+```
 
 ### Pre-check (main agent, mandatory)
 
@@ -102,7 +133,7 @@ Before starting pre-check, set `CRAWLER_COOKIE_STATE` to a file under the run ou
 
 `category-to-list_example.com_20260622_153000/cookies/example.com.json`
 
-If the pre-check or a category crawl hits a network-unreachable condition, enable CharlesPikachu/freeproxy and obtain candidate proxies with `get_distinct_proxies_from_freeproxy(...)` from `combine/patchright_compat.py` when available. Probe candidates against the target domain and continue with the first proxy that can render the expected public page. Keep crawling synchronously with that proxy until it becomes unhealthy, then refresh the proxy pool and retry from the saved progress point.
+If the pre-check or a category crawl hits a network-unreachable condition, enable CharlesPikachu/freeproxy and obtain candidate proxies with `get_distinct_proxies_from_freeproxy(...)` from `combine/patchright_compat.py` when available. Probe candidates against the target domain and continue with the first proxy that can render the expected public page. Keep the selected proxy scoped to the affected category subagent until it becomes unhealthy, then refresh the proxy pool and retry from the saved progress point.
 
 ### Proxy Recovery
 
@@ -120,7 +151,7 @@ When direct access or the current proxy fails with network-unreachable symptoms,
 
 ### Category Crawl Input
 
-Each synchronous category crawl should use this shape:
+Each category subagent crawl should use this shape:
 
 ```json
 {
@@ -143,7 +174,7 @@ The category crawl must:
 - **Use Patchright through `combine/patchright_compat.py` for all browser-based crawling.** Do NOT use ordinary Playwright.
 - Use `activeProxy` only when direct access is unhealthy. If `activeProxy` is set, configure it with `CRAWLER_PROXY=<activeProxy>` before browser context creation.
 - Use the provided `cookieState` by setting `CRAWLER_COOKIE_STATE=<cookieState>` for the whole category crawl.
-- Preserve the configured architecture: synchronous crawl, randomized fingerprint per context, controlled randomized delays, resumable progress, proxy recovery through freeproxy, and Cookie persistence via `CRAWLER_COOKIE_STATE`.
+- Preserve the configured architecture inside the single-category crawl: randomized fingerprint per context, controlled randomized delays, resumable progress, proxy recovery through freeproxy, and Cookie persistence via `CRAWLER_COOKIE_STATE`.
 - Crawl only the provided `url`.
 - **Use the provided `totalPages` and `perPage` to determine the page range.** Construct page URLs directly as `url?page={N}&per-page={perPage}` for N in `1..totalPages`. Do NOT attempt to detect pagination controls or count page links from the DOM — this value was already determined by the main agent.
 - Treat the provided numeric `categoryIds` as upstream category context.
@@ -177,7 +208,7 @@ For permission failures, the `error` should identify the missing capability, for
 
 `Permission denied: PowerShell(Get-Content ...) required to inspect the exported JSON file`
 
-Run category crawls synchronously. Never run two category crawls at the same time for the same target site.
+Run pages within a single category crawl sequentially. Category-level parallelism is controlled only by the main agent's subagent limit.
 
 ## Article output
 
@@ -244,13 +275,13 @@ Write `pipeline_manifest.json` with this structure:
 }
 ```
 
-Build the manifest from synchronous category results. Include `activeProxy`, `attemptedProxies`, `cookieState`, and `resumeState` for every category so recovery decisions can be audited. For failed category crawls, set `status` to `failed`, set `articleListOutput` to `null`, set `articleCount` to `0`, set `validated` to `false`, and record a concise `error`.
+Build the manifest from category subagent results. Include `activeProxy`, `attemptedProxies`, `cookieState`, and `resumeState` for every category so recovery decisions can be audited. For failed category crawls, set `status` to `failed`, set `articleListOutput` to `null`, set `articleCount` to `0`, set `validated` to `false`, and record a concise `error`.
 
 When writing the manifest, normalize successful `articleListOutput` to a path relative to `outputDir` if the category result returns a path that includes `outputDir`. This keeps the manifest portable inside the run directory.
 
 ## Failure handling
 
-- Keep category crawling synchronous with effective concurrency `1`.
+- Keep category-subagent concurrency at or below `4`.
 - If one category reports a clear blocker after retry/proxy recovery is exhausted, record the failure in the manifest and continue with the next category.
 - If one category reports `Permission denied:`, record that category as failed and continue with the next category. At the end, report that the failed category needs additional tool permission before retrying.
 - If two consecutive categories fail with the same `Permission denied:` capability, stop the batch early, write the manifest for completed and failed categories so far, and report the missing permission instead of producing repeated failures.
