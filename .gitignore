@@ -4,5 +4,6 @@
 **/.tmp/
 **/__pycache__/
 *.pyc
+.test-tmp/
 
 category-to-list_cers.org.cn_*/

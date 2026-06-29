@@ -1,11 +1,11 @@
 ---
 name: category-to-list-pipeline
-description: Use when the user wants to identify website category links and crawl article-list links for each matched category, especially when connecting get-category output to web-list-scraper with categoryIds through parallel, resumable per-category subagent crawls.
+description: Use when the user wants to identify website category links, crawl article-list links for each matched category, automatically continue into content-detail extraction after pipeline_manifest.json is written, automatically continue into COS asset upload after content_manifest.json is written, and automatically continue into Shanghuiyi article pushing after cos_upload_manifest.json is written, especially when connecting get-category output to web-list-scraper, category-list-content-scraper, category-content-cos-uploader, and category-article-pusher through parallel, resumable per-category subagent crawls.
 ---
 
 # Category To List Pipeline
 
-Use this skill to run a two-stage workflow: first get matched category links with `get-category`, then crawl each matched category with `web-list-scraper` by dispatching bounded parallel category subagents.
+Use this skill to run a staged workflow: first get matched category links with `get-category`, then crawl each matched category with `web-list-scraper` by dispatching bounded parallel category subagents. After `pipeline_manifest.json` is written, continue with `category-list-content-scraper` by default to extract 正文内容 and classify 外链/微信 links, unless the user explicitly asks for article-list links only or explicitly says to skip 正文/content extraction. After `content_manifest.json` is written, continue with `category-content-cos-uploader` by default to upload 正文图片/附件 and 外链文件 to Tencent COS, unless the user explicitly says to skip COS upload. After `cos_upload_manifest.json` is written, continue with `category-article-pusher` by default to push the COS-rewritten articles to Shanghuiyi, reusing the pipeline `APP_KEY`, unless the user explicitly says to skip article pushing/publishing.
 
 The main agent coordinates pre-checks, allocates isolated per-category state, dispatches category crawl subagents, and merges their structured results. Run at most four category subagents at the same time.
 
@@ -83,6 +83,9 @@ If `appKey` is missing, ask for it first and do not start crawling.
 9. Ensure every exported article item includes the same `categoryIds` value.
 10. Write each category crawl to a separate output file so categories from the same domain cannot overwrite each other.
 11. Collect each category subagent result and write `pipeline_manifest.json` after all category crawls complete or are recorded as failed.
+12. Invoke `category-list-content-scraper` with the run directory and `pipeline_manifest.json` immediately after the manifest is written. Only skip this stage when the user explicitly asks for article-list links only or explicitly says to skip 正文/content extraction. That stage reads each `articleListOutput`, skips file/external/WeChat links according to the list-item flags, crawls same-site detail pages, and writes `<栏目名称>正文.json`, `<栏目名称>外链.json`, and `<栏目名称>WechatLink.txt` outputs with at most three category subagents active.
+13. Invoke `category-content-cos-uploader` with the run directory and `content_manifest.json` immediately after `content_manifest.json` is written. Only skip this stage when the user explicitly says to skip COS upload. That stage asks for `shid` if missing, processes each category's正文 and外链 JSON, uploads matching files/images to COS, skips videos for stability, replaces URLs in place, and writes `cos_upload_manifest.json` with at most four category subagents active.
+14. Invoke `category-article-pusher` with the run directory, `cos_upload_manifest.json`, and the existing pipeline `APP_KEY` immediately after `cos_upload_manifest.json` is written. Only skip this stage when the user explicitly says to skip article pushing/publishing. That stage reads each category's COS-rewritten正文 and外链 JSON, pushes records to `https://www.shanghuiyi.com/open/ai/article/pushArticle`, and writes `article_push_manifest.json` with at most four category subagents active.
 
 ## Parallel Category Crawl
 
@@ -114,6 +117,7 @@ Constraints:
 - Use the provided `totalPages` and `perPage`; do not rediscover pagination.
 - Persist progress to the provided `resumeState` after every page.
 - Add the provided numeric `categoryIds` to every exported article item.
+- Add `publishTime` to every exported article item. Use `yyyy-mm-dd hh:mm:ss` when found; use `""` when no reliable publish time can be found.
 - Write only this category's article-list JSON under `outputDir`.
 - Return only the structured category result JSON.
 ```
@@ -179,6 +183,7 @@ The category crawl must:
 - **Use the provided `totalPages` and `perPage` to determine the page range.** Construct page URLs directly as `url?page={N}&per-page={perPage}` for N in `1..totalPages`. Do NOT attempt to detect pagination controls or count page links from the DOM — this value was already determined by the main agent.
 - Treat the provided numeric `categoryIds` as upstream category context.
 - Add that same `categoryIds` value to every exported article item.
+- Extract the publish time for every exported article item and write it as `publishTime` in `yyyy-mm-dd hh:mm:ss` format. If no reliable publish time can be found, write `publishTime: ""`.
 - Write the article-list JSON under `outputDir`.
 - Persist `resumeState` after every successfully crawled page and after recording any failed page.
 - Preserve `web-list-scraper` crawl pacing, browser warm-up, natural scrolling, and validation rules.
@@ -218,6 +223,7 @@ Each downstream article-list JSON item must follow the `web-list-scraper` output
 {
   "url": "https://example.com/article/123",
   "title": "Example article title",
+  "publishTime": "2026-06-27 09:30:00",
   "categoryIds": 123,
   "isOutLink": false,
   "isFileLink": false,
@@ -241,6 +247,9 @@ Inside the directory, store:
 - `progress/` with one resumable progress file per category crawl
 - one article-list JSON file per matched category
 - `pipeline_manifest.json`
+- default content extraction outputs: `content-progress/`, `content_manifest.json`, and per-category `<栏目名称>正文.json`, `<栏目名称>外链.json`, and `<栏目名称>WechatLink.txt` files from `category-list-content-scraper`
+- default COS upload outputs: `cos-upload-state/` and `cos_upload_manifest.json` from `category-content-cos-uploader`
+- default article pushing outputs: `article-push-state/` and `article_push_manifest.json` from `category-article-pusher`
 
 Use filenames that include the safe category label and target domain, for example:
 
@@ -285,5 +294,5 @@ When writing the manifest, normalize successful `articleListOutput` to a path re
 - If one category reports a clear blocker after retry/proxy recovery is exhausted, record the failure in the manifest and continue with the next category.
 - If one category reports `Permission denied:`, record that category as failed and continue with the next category. At the end, report that the failed category needs additional tool permission before retrying.
 - If two consecutive categories fail with the same `Permission denied:` capability, stop the batch early, write the manifest for completed and failed categories so far, and report the missing permission instead of producing repeated failures.
-- Preserve `web-list-scraper` validation rules for each category. A category is successful only when its exported link count matches the actual article-list count; a clear blocker is a failed category with an `error` in the manifest.
+- Preserve `web-list-scraper` validation rules for each category. A category is successful when its exported link count matches the actual article-list count and every exported item includes `publishTime` as either `""` or a normalized timestamp; a clear blocker is a failed category with an `error` in the manifest.
 - At the end, report the matched category count, successful crawl count, failed crawl count, and manifest path.

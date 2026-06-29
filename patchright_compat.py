@@ -18,17 +18,24 @@ from typing import Any
 # Configuration defaults
 # ---------------------------------------------------------------------------
 
-_DELAY_MIN = float(os.environ.get("CRAWLER_DELAY_MIN", "2"))
-_DELAY_MAX = float(os.environ.get("CRAWLER_DELAY_MAX", "5"))
 _VIEWPORT_WIDTH_RANGE = (1280, 1440)
 _VIEWPORT_HEIGHT_RANGE = (720, 900)
 _DEVICE_SCALE_FACTORS = (1, 1.25, 1.5, 2)
 _CHROME_VERSION_RANGE = (120, 130)
 
 
+def delay_range() -> tuple[float, float]:
+    """Return the currently configured request delay range."""
+    return (
+        float(os.environ.get("CRAWLER_DELAY_MIN", "2")),
+        float(os.environ.get("CRAWLER_DELAY_MAX", "5")),
+    )
+
+
 def random_delay_seconds() -> float:
     """Return a random delay between CRAWLER_DELAY_MIN and CRAWLER_DELAY_MAX."""
-    return random.uniform(_DELAY_MIN, _DELAY_MAX)
+    delay_min, delay_max = delay_range()
+    return random.uniform(delay_min, delay_max)
 
 
 def controlled_sleep() -> None:
@@ -101,7 +108,7 @@ def new_context_args() -> dict[str, Any]:
     # Proxy configuration
     proxy_url = os.environ.get("CRAWLER_PROXY")
     if proxy_url:
-        ctx["proxy"] = {"server": proxy_url}
+        ctx["proxy"] = parse_proxy_for_patchright(proxy_url)
 
     # Cookie state persistence
     cookie_state = os.environ.get("CRAWLER_COOKIE_STATE")
@@ -142,20 +149,94 @@ FREEPROXY_SOURCE_MAP: dict[str, str] = {
 }
 
 
+def freeproxy_enabled() -> bool:
+    """Return whether freeproxy recovery is enabled for this process."""
+    return os.environ.get("CRAWLER_USE_FREEPROXY", "").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def parse_proxy_for_patchright(proxy_url: str) -> dict[str, str]:
+    """Normalize a proxy URL to Patchright's context proxy shape."""
+    proxy_url = proxy_url.strip()
+    if "://" not in proxy_url:
+        proxy_url = f"http://{proxy_url}"
+    return {"server": proxy_url}
+
+
+def _csv_env(name: str) -> list[str]:
+    return [item.strip() for item in os.environ.get(name, "").split(",") if item.strip()]
+
+
+def _freeproxy_filter_rule(
+    protocols: list[str] | None = None,
+    countries: list[str] | None = None,
+    anonymity: list[str] | None = None,
+) -> dict[str, list[str]]:
+    filter_rule: dict[str, list[str]] = {}
+    protocols = protocols or _csv_env("CRAWLER_FREEPROXY_PROTOCOLS")
+    countries = countries or _csv_env("CRAWLER_FREEPROXY_COUNTRIES")
+    anonymity = anonymity or _csv_env("CRAWLER_FREEPROXY_ANONYMITY")
+    if protocols:
+        filter_rule["protocol"] = protocols
+    if countries:
+        filter_rule["country_code"] = countries
+    if anonymity:
+        filter_rule["anonymity"] = anonymity
+    return filter_rule
+
+
+def _load_freeproxy_builder() -> Any:
+    try:
+        from freeproxy.modules import BuildProxiedSession
+
+        return BuildProxiedSession
+    except ImportError:
+        from pyfreeproxy import BuildProxiedSession
+
+        return BuildProxiedSession
+
+
+def _proxy_value(proxy: Any) -> str | None:
+    if isinstance(proxy, dict):
+        raw = proxy.get("proxy") or proxy.get("server")
+        protocol = proxy.get("protocol")
+        ip = proxy.get("ip")
+        port = proxy.get("port")
+    else:
+        raw = getattr(proxy, "proxy", None) or getattr(proxy, "server", None)
+        protocol = getattr(proxy, "protocol", None)
+        ip = getattr(proxy, "ip", None)
+        port = getattr(proxy, "port", None)
+
+    if raw:
+        return raw if "://" in raw else f"http://{raw}"
+    if protocol and ip and port:
+        return f"{protocol}://{ip}:{port}"
+    if ip and port:
+        return f"http://{ip}:{port}"
+    return None
+
+
 def get_distinct_proxies_from_freeproxy(
     count: int = 10,
     protocols: list[str] | None = None,
     countries: list[str] | None = None,
     anonymity: list[str] | None = None,
-) -> list[dict[str, str]]:
+) -> list[str]:
     """Collect distinct proxies from freeproxy sources.
 
-    Returns a list of ``{"server": "http://host:port"}`` dicts suitable for
-    Patchright context proxy configuration.  Returns an empty list when
-    pyfreeproxy is not installed or all sources fail.
+    Returns normalized proxy URLs. Returns an empty list when freeproxy is not
+    enabled, unavailable, or all configured sources fail.
     """
+    if not freeproxy_enabled():
+        return []
+
     try:
-        from pyfreeproxy import BuildProxiedSession
+        BuildProxiedSession = _load_freeproxy_builder()
     except ImportError:
         return []
 
@@ -164,13 +245,7 @@ def get_distinct_proxies_from_freeproxy(
     )
     max_pages = int(os.environ.get("CRAWLER_FREEPROXY_MAX_PAGES", "1"))
 
-    filter_rule: dict[str, Any] = {}
-    if protocols:
-        filter_rule["protocols"] = protocols
-    if countries:
-        filter_rule["countries"] = countries
-    if anonymity:
-        filter_rule["anonymity"] = anonymity
+    filter_rule = _freeproxy_filter_rule(protocols, countries, anonymity)
 
     all_proxies: list[str] = []
     seen: set[str] = set()
@@ -179,16 +254,28 @@ def get_distinct_proxies_from_freeproxy(
         mapped = FREEPROXY_SOURCE_MAP.get(source_name.lower(), source_name)
         try:
             session = BuildProxiedSession(
-                {"type": mapped, "max_pages": max_pages, "filter_rule": filter_rule}
+                {
+                    "type": mapped,
+                    "max_pages": max_pages,
+                    "disable_print": True,
+                    "filter_rule": filter_rule,
+                }
             )
             proxies = session.refreshproxies()
             for p in proxies:
-                raw = p.get("proxy", "")
+                raw = _proxy_value(p)
                 if raw and raw not in seen:
                     seen.add(raw)
                     all_proxies.append(raw)
         except Exception:
             continue
 
-    random.shuffle(all_proxies)
-    return [{"server": p} for p in all_proxies[:count]]
+    return all_proxies[:count]
+
+
+def get_proxy_from_freeproxy() -> dict[str, str] | None:
+    """Return the first freeproxy candidate in Patchright context shape."""
+    proxies = get_distinct_proxies_from_freeproxy(1)
+    if not proxies:
+        return None
+    return parse_proxy_for_patchright(proxies[0])

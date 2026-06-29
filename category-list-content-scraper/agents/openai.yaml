@@ -1,0 +1,7 @@
+interface:
+  display_name: "Category List Content Scraper"
+  short_description: "从栏目列表导出正文、外链与微信链接"
+  default_prompt: "Use $category-list-content-scraper after category-to-list-pipeline finishes to read pipeline_manifest.json and export per-category content, outer-link, and WeChat-link outputs."
+
+policy:
+  allow_implicit_invocation: true

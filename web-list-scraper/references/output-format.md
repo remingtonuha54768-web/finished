@@ -6,6 +6,7 @@ Write a JSON array. Each item must contain these base fields:
 
 - `url`: normalized absolute URL
 - `title`: article title text corresponding to the URL
+- `publishTime`: article publish time in `yyyy-mm-dd hh:mm:ss` format, or `""` when no reliable publish time can be found
 - `isOutLink`: boolean
 - `isFileLink`: boolean
 - `isWechatLink`: boolean
@@ -19,6 +20,7 @@ Example:
   {
     "url": "https://example.com/article/123",
     "title": "Example article title",
+    "publishTime": "2026-06-27 09:30:00",
     "categoryIds": 123,
     "isOutLink": false,
     "isFileLink": false,
@@ -27,6 +29,7 @@ Example:
   {
     "url": "https://cdn.example.net/report.pdf",
     "title": "Annual report PDF",
+    "publishTime": "2026-06-27 10:00:00",
     "categoryIds": 123,
     "isOutLink": true,
     "isFileLink": true,
@@ -35,6 +38,7 @@ Example:
   {
     "url": "https://mp.weixin.qq.com/s/abc123",
     "title": "WeChat article title",
+    "publishTime": "",
     "categoryIds": 123,
     "isOutLink": true,
     "isFileLink": false,
@@ -85,6 +89,27 @@ Use this priority order:
 3. A meaningful `title` attribute from the primary link when visible text is empty or generic.
 
 Normalize titles by trimming leading/trailing whitespace and collapsing repeated internal whitespace. Keep the title tied to the same list item as the URL. Do not open article-detail pages solely to fill or improve titles.
+
+## Publish time extraction
+
+Each output item must include a `publishTime` string field. When a reliable publication time can be found, store the publication time corresponding to the same article-list item as the exported URL. When no reliable publication time can be found after the allowed extraction attempts, set `publishTime` to `""`.
+
+Use this priority order:
+
+1. A `time[datetime]` value, visible date/time text, or date/time attribute inside the same repeated list item as the selected article URL.
+2. The nearest date/time element adjacent to the title within the confirmed article-list region, such as `.date`, `.time`, `.publish`, `.pubdate`, or equivalent site-specific metadata.
+3. The article detail page's public publish-time metadata only when the list item does not contain a reliable time. Keep the same low-pressure Patchright pacing and do not use detail pages to replace an already reliable list timestamp.
+
+Normalize non-empty `publishTime` values to `yyyy-mm-dd hh:mm:ss`:
+
+- Convert Chinese date formats such as `2026年6月7日 9:30` to `2026-06-07 09:30:00`.
+- Convert slash or dot formats such as `2026/06/07` or `2026.06.07` to `2026-06-07 00:00:00`.
+- If the source provides only a date, append `00:00:00`.
+- If the source omits seconds, append `:00`.
+- If the source omits the year but the surrounding page or crawl context clearly provides it, fill the year from that context; otherwise treat the time as unresolved and write `""`.
+- Do not use the crawl time, current system time, or file timestamp as a fallback.
+
+The crawl may still succeed when `publishTime` is `""`, as long as the field is present. Use `""` only after checking list-item metadata and, when appropriate, the paced detail-page fallback.
 
 ## `isOutLink` rule
 

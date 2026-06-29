@@ -1,0 +1,7 @@
+interface:
+  display_name: "Category Content COS Uploader"
+  short_description: "上传栏目正文和外链资源到腾讯云 COS"
+  default_prompt: "Use $category-content-cos-uploader after category-list-content-scraper finishes to upload assets to Tencent COS, then continue to $category-article-pusher by default."
+
+policy:
+  allow_implicit_invocation: true

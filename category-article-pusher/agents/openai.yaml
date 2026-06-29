@@ -1,0 +1,7 @@
+interface:
+  display_name: "Category Article Pusher"
+  short_description: "推送栏目文章到商会易接口"
+  default_prompt: "Use $category-article-pusher after category-content-cos-uploader finishes to read cos_upload_manifest.json and push category articles to Shanghuiyi."
+
+policy:
+  allow_implicit_invocation: true

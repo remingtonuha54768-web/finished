@@ -27,7 +27,7 @@ This skill is intentionally split into analysis, crawl, and validation phases so
 
 1. Discover the article-list region internally and estimate the pagination range.
 2. Crawl the full article list and export links without pausing for user confirmation.
-3. Validate that the final exported link count matches the actual article-list count on the crawled pages, using the same `patchright` rendered browser strategy when available.
+3. Validate that the final exported link count matches the actual article-list count on the crawled pages, and that every exported item includes a `publishTime` field whose value is either `""` or `yyyy-mm-dd hh:mm:ss`.
 4. If the counts do not match, inspect the page and fix the crawling logic, then crawl again.
 
 ## What this skill should produce
@@ -48,6 +48,7 @@ Each item in the JSON array must have this base structure:
 {
   "url": "https://example.com/article/123",
   "title": "Example article title",
+  "publishTime": "2026-06-27 09:30:00",
   "isOutLink": false,
   "isFileLink": false,
   "isWechatLink": false
@@ -60,6 +61,7 @@ When this skill is called with upstream category context, add that category's nu
 {
   "url": "https://example.com/article/123",
   "title": "Example article title",
+  "publishTime": "2026-06-27 09:30:00",
   "categoryIds": 123,
   "isOutLink": false,
   "isFileLink": false,
@@ -71,7 +73,7 @@ When no category context is provided, omit `categoryIds`.
 
 Read [references/output-format.md](./references/output-format.md) before exporting results.
 
-The task is only complete when the exported link count matches the actual article-list count found on the crawled pages.
+The task is only complete when the exported link count matches the actual article-list count found on the crawled pages and every exported item includes `publishTime` as either `""` or a normalized `yyyy-mm-dd hh:mm:ss` value.
 
 ## High-level behavior
 
@@ -83,7 +85,7 @@ The task is only complete when the exported link count matches the actual articl
 - When the crawl scope is large or the network is unstable, use resumable progress tracking rather than trying to finish everything in one pass.
 - Do not guess when the expected link count or maximum page count is uncertain.
 - If the crawl scope is too uncertain to execute reliably, stop and explain the uncertainty instead of pausing for confirmation.
-- **After extraction, self-verify the exported link count against the actual article-list count. This is not optional — the crawl is incomplete until counts match.**
+- **After extraction, self-verify the exported link count against the actual article-list count and verify every record contains `publishTime`. This is not optional — the crawl is incomplete until counts match and publish-time fields are present.**
 - If the counts do not match, run the diagnostic checklist, identify the root cause, fix the crawling logic, and retry.
 - If after 3 repair attempts the counts still do not match, stop and report the structured failure result.
 - Do not report completion while there are unfinished pages, unresolved failed pages, or validation mismatches.
@@ -450,16 +452,17 @@ Before writing or running any crawler script, perform the analysis-to-script gat
    - If the page content contains "Checking your browser", CAPTCHA, or a blank page with no articles where articles are expected, treat it as a WAF challenge and rotate fingerprint.
    - If the DNS was previously working but now fails, check for CNAME hijack: run a DNS lookup and compare with the original resolution. Record the finding.
 3. Restrict extraction to anchors inside the internally confirmed article-list region.
-4. Extract the article title that corresponds to each exported link.
+4. Extract the article title and publish time that correspond to each exported link.
 5. Normalize every extracted link to an absolute URL.
-6. Deduplicate links after normalization.
-7. If the crawl was started from an upstream category item, copy that item's numeric `categoryIds` into every exported link record.
-8. Classify each link as `isOutLink`, `isFileLink`, and `isWechatLink`.
-9. Write the JSON file using the required filename pattern.
-10. Validate the exported link count against the actual article-list count observed across the crawled pages, using the validation rules below.
-11. If the counts do not match, analyze the page structure and the crawling logic, fix the issue, and crawl again.
-12. Only report completion when the counts match.
-13. Tell the user where the file was written and how many links were exported.
+6. Normalize every extracted publish time to `yyyy-mm-dd hh:mm:ss`; if no reliable publish time can be found, set `publishTime` to `""`.
+7. Deduplicate links after normalization.
+8. If the crawl was started from an upstream category item, copy that item's numeric `categoryIds` into every exported link record.
+9. Classify each link as `isOutLink`, `isFileLink`, and `isWechatLink`.
+10. Write the JSON file using the required filename pattern.
+11. Validate the exported link count against the actual article-list count observed across the crawled pages, and validate that every exported item includes `publishTime`.
+12. If the counts do not match, or if any record lacks the `publishTime` field or has a non-empty malformed `publishTime`, analyze the page structure and the crawling logic, fix the issue, and crawl again.
+13. Only report completion when the counts match and all exported records include `publishTime` as either `""` or a normalized timestamp.
+14. Tell the user where the file was written and how many links were exported.
 
 ## Self-validation loop
 
@@ -469,7 +472,8 @@ After each crawl pass:
 2. Reopen or re-render the crawled list pages for validation using the same `patchright` browser strategy when the dependency is available.
 3. Count the actual number of article entries in the internally confirmed article-list region across the validated rendered pages.
 4. Count the number of exported links after normalization and deduplication.
-5. Compare the two totals.
+5. Confirm every exported record includes `publishTime`; non-empty values must match `yyyy-mm-dd hh:mm:ss`, and unknown values must be `""`.
+6. Compare the two totals.
 
 Validation browser rules:
 
@@ -505,14 +509,15 @@ When exported count ≠ actual article-list count, systematically check each of 
 6. **Duplicate handling errors** — Are distinct article URLs being collapsed incorrectly (e.g. by URL-normalization that strips needed query params)? Or are duplicate URLs NOT being collapsed?
 7. **Direct-request scraping vs browser rendering** — Is the DOM different between the crawl and validation passes? If using direct requests, switch to browser rendering.
 8. **Load-more / infinite-scroll not exhausted** — Did the crawl click "load more" enough times? Did it scroll far enough to trigger lazy loading?
-9. **SSL or network failures** — Did any pages fail silently during the crawl? Check the failed-page queue.
-10. **Dynamic content / A/B testing** — Does the page serve different content on different visits? Compare two validation passes with different fingerprints.
+9. **Missing or malformed publish time** — Is the date/time outside the selected list item, represented by a `time[datetime]` attribute, split across sibling nodes, or present only on the detail page?
+10. **SSL or network failures** — Did any pages fail silently during the crawl? Check the failed-page queue.
+11. **Dynamic content / A/B testing** — Does the page serve different content on different visits? Compare two validation passes with different fingerprints.
 
 ### Count mismatch: fix and retry
 
 After identifying the likely cause from the diagnostic checklist:
 
-1. **Apply the fix** — Adjust the selector, expand the page range, fix the anchor selection, correct the filter, or switch strategy.
+1. **Apply the fix** — Adjust the selector, expand the page range, fix the anchor or publish-time selection, correct the filter, or switch strategy.
 2. **Re-crawl** — Run the full crawl again with the corrected logic. Do NOT patch the existing export — start fresh so the counts are cleanly comparable.
 3. **Re-validate** — Run the exact same count comparison again.
 4. **Track attempts** — Record what was tried and what changed. If the same fix was tried before without success, try a different diagnosis.
@@ -566,13 +571,18 @@ Required candidate flow:
 3. If the list region and repeated list-item structure are stable, extract from those DOM nodes first. Only use broader page-level candidate discovery when the DOM structure cannot be reliably located, and record that uncertainty.
 4. For each list item, collect all link-like targets before filtering: `<a href>`, `data-url`, `data-href`, `data-link`, `onclick` URLs, and redirect query targets such as `url`, `target`, `redirect`, `to`, or `link`.
 5. Select the primary article destination from that item using visible title text, DOM prominence, surrounding metadata, and page context.
-6. Use URL shape only as secondary evidence after candidates have been collected. URL shape must never be the entry condition for the candidate set.
+6. Extract the publish time from the same item whenever possible: prefer `time[datetime]`, visible date/time text, or nearby metadata nodes such as `.date`, `.time`, `.publish`, `.pubdate`, or site-specific equivalents.
+7. If the list item lacks a reliable publish time, fetch the article detail page with the same low-pressure Patchright strategy and extract public publish-time metadata; do not use detail-page fallback when the list item already contains a reliable timestamp.
+8. Normalize the publish time to `yyyy-mm-dd hh:mm:ss`. If only a date is present, append `00:00:00`; if seconds are missing, append `:00`; if the year is absent, fill it only from clear page context. If no reliable publish time remains, write `publishTime: ""`.
+9. Use URL shape only as secondary evidence after candidates have been collected. URL shape must never be the entry condition for the candidate set.
 
 Before claiming completion, perform this anti-shortcut self-check:
 
 - Confirm no selector or script used fixed article URL patterns such as `/site/content/`, `/news/`, `.html`, numeric IDs, or same-domain-only collection to build candidates.
 - Confirm DOM/list-item extraction was used whenever the article-list region and repeated item structure were reliably identifiable.
 - Confirm every repeated list item was scanned for all link-like targets, not only the first `<a>`.
+- Confirm publish times were extracted from the same repeated list items or from paced detail-page fallback only when list metadata was absent.
+- Confirm every exported record includes `publishTime`; non-empty values match `yyyy-mm-dd hh:mm:ss`, empty values are `""`, and no value is invented from crawl time or filesystem timestamp.
 - Confirm external links, redirected links, file links, and WeChat links were kept as candidates before classification.
 - Spot-check a few non-standard or external-looking entries when present.
 - State the candidate-construction method in the final report. It must say that candidates were built from the rendered list-item DOM structure, not URL patterns. If this statement cannot honestly be made, the crawl is not complete.
@@ -589,14 +599,17 @@ Do not export:
 
 If a list item contains multiple links, prefer the primary article-detail link.
 
-For each exported link, include the corresponding article title:
+For each exported link, include the corresponding article title and publish time:
 
 - Add a `title` string field to every output item.
+- Add a `publishTime` string field to every output item. Use `yyyy-mm-dd hh:mm:ss` when a reliable publish time is found; use `""` when it is not.
 - If upstream category context provides `categoryIds`, add the same numeric `categoryIds` value to every output item from that category crawl.
 - Prefer the visible text of the primary article-detail link.
 - If the primary link text is empty or generic, use the nearest title element inside the same article-list item, such as a heading, title span, or title attribute.
 - Normalize title whitespace by trimming leading/trailing whitespace and collapsing repeated internal whitespace.
-- Keep the title tied to the same list item as the exported URL.
+- Keep the title and publish time tied to the same list item as the exported URL.
+- Prefer publish time from `time[datetime]`, visible date/time text, or nearby list-item metadata. Normalize Chinese, slash, and dot date formats; use `00:00:00` when only a date is present.
+- If publish time is absent from the list item, inspect the article detail page for public publish-time metadata using the same Patchright pacing. If no reliable value is found, set `publishTime` to `""`. Do not invent a value from crawl time, current time, or filesystem timestamps.
 - Do not open article-detail pages solely to fill or improve titles.
 
 ## Classification rules
